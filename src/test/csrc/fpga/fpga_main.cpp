@@ -325,6 +325,12 @@ void fpga_finish() {
   }
 #endif
 
+#ifdef DIFFTEST_HOSTIF_GBUS
+  // start() has joined the slot receiver and dispatch worker; disable the link
+  // before ILA upload and transport teardown.
+  if (fpga_ila_triggered)
+    xdma_device->fpga_io(HOST_IO_LINK_ENABLE, false);
+#endif
   delete xdma_device;
 
   if (args.refdrive_trace_name)
@@ -399,8 +405,10 @@ int fpga_get_result(uint8_t step) {
   if (trapCode != STATE_RUNNING) {
     xdma_device->fpga_io(HOST_IO_ILA_TRIGGER, true);
     fpga_ila_triggered = true;
+#ifndef DIFFTEST_HOSTIF_GBUS
     // Release endpoint backpressure while ILA collects post-trigger samples.
     xdma_device->fpga_io(HOST_IO_LINK_ENABLE, false);
+#endif
     if (trapCode == STATE_GOODTRAP)
       return FPGA_GOODTRAP;
     else
