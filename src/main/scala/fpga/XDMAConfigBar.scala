@@ -33,9 +33,10 @@ import difftest.common.AXI4LiteBundle
   *   - 0x1c: HOST_IO_RAM_SIZE_MB
   *   - 0x20: HOST_IO_MEM_INIT
   *   - 0x24: HOST_IO_MEM_CPU
-  *   - 0x28: HOST_IO_MEM_H2C
+  *   - 0x28: HOST_IO_MEM_H2C (W: bit0=enable, bit1=sparse; R: [1:0]=status, bit2=sparse)
   *   - 0x2c: HOST_IO_H2C_SIZE_MB
   *   - 0x30: HOST_IO_CPU_AXI_DELAY
+  *   - 0x40: HOST_IO_CAPS (RO: bit0=sparse H2C)
   */
 class XDMAHostCtrlIO extends Bundle {
   val reset = Bool()
@@ -48,6 +49,7 @@ class XDMAHostCtrlIO extends Bundle {
 class XDMAMemCtrlIO extends Bundle {
   val memInit = Output(Bool())
   val memH2C = Output(Bool())
+  val memH2CSparse = Output(Bool())
   val memCPU = Output(Bool())
   val seed = Output(UInt(32.W))
   val ramSizeMB = Output(UInt(32.W))
@@ -81,6 +83,7 @@ class XDMAConfigBar(val addrWidth: Int = 32, val dataWidth: Int = 32) extends Mo
   }))
 
   private val ilaBase = RegInit(0.U(64.W))
+  private val h2cSparseMode = RegInit(false.B)
   io.ilaBase := ilaBase
   io.ilaSize := regfile(XDMAConfigReg.IlaSize.id)
 
@@ -91,6 +94,7 @@ class XDMAConfigBar(val addrWidth: Int = 32, val dataWidth: Int = 32) extends Mo
   io.hostCtrl.squashMaxFused := regfile(XDMAConfigReg.SquashMaxFused.id)(7, 0)
   io.memCtrl.memInit := regfile(XDMAConfigReg.MemInit.id)(0)
   io.memCtrl.memH2C := regfile(XDMAConfigReg.MemH2C.id)(0)
+  io.memCtrl.memH2CSparse := h2cSparseMode
   io.memCtrl.memCPU := regfile(XDMAConfigReg.MemCPU.id)(0)
   io.memCtrl.seed := regfile(XDMAConfigReg.Seed.id)
   io.memCtrl.ramSizeMB := regfile(XDMAConfigReg.RamSizeMB.id)
@@ -135,7 +139,14 @@ class XDMAConfigBar(val addrWidth: Int = 32, val dataWidth: Int = 32) extends Mo
     wValid := true.B
   }
   when(doWrite) {
-    when(writeWord < numRegs.U) {
+    when(writeWord === XDMAConfigReg.MemH2C.id.U) {
+      val oldMemH2C = Cat(regfile(writeIdx)(dataWidth - 1, 2), h2cSparseMode, regfile(writeIdx)(0))
+      val merged = mergeByByte(oldMemH2C, nextWData, nextWStrb)
+      // Latch bit 1 as sparse mode and keep bit 1 clear in regfile(MemH2C) so polling
+      // (read & 0x3) reports 1 (running) instead of colliding with 3 (error).
+      h2cSparseMode := merged(1)
+      regfile(writeIdx) := Cat(merged(dataWidth - 1, 2), 0.U(1.W), merged(0))
+    }.elsewhen(writeWord < numRegs.U) {
       regfile(writeIdx) := mergeByByte(regfile(writeIdx), nextWData, nextWStrb)
     }
     when(writeWord === XDMAConfigReg.IlaBaseLo.id.U && nextWStrb.orR) {
@@ -151,6 +162,8 @@ class XDMAConfigBar(val addrWidth: Int = 32, val dataWidth: Int = 32) extends Mo
   val arReady = RegInit(true.B)
   val rValid = RegInit(false.B)
   val rData = Reg(UInt(dataWidth.W))
+  private val capsAddrWord = numRegs.U // 0x40: HOST_IO_CAPS (RO)
+  private val capsValue = 1.U(dataWidth.W) // bit 0: Sparse H2C supported
 
   io.axilite.ar.ready := arReady
   io.axilite.r.valid := rValid
@@ -160,7 +173,16 @@ class XDMAConfigBar(val addrWidth: Int = 32, val dataWidth: Int = 32) extends Mo
   when(io.axilite.ar.valid && arReady) {
     val readWord = io.axilite.ar.bits.addr(addrWidth - 1, 2)
     val readIdx = readWord(idxBits - 1, 0)
-    rData := Mux(readWord < numRegs.U, regfile(readIdx), 0.U)
+    val regVal = Mux(
+      readWord === XDMAConfigReg.MemH2C.id.U,
+      Cat(regfile(readIdx)(dataWidth - 1, 3), h2cSparseMode, regfile(readIdx)(1, 0)),
+      regfile(readIdx),
+    )
+    rData := Mux(
+      readWord === capsAddrWord,
+      capsValue,
+      Mux(readWord < numRegs.U, regVal, 0.U),
+    )
     arReady := false.B
     rValid := true.B
   }.elsewhen(rValid && io.axilite.r.ready) {
@@ -168,10 +190,11 @@ class XDMAConfigBar(val addrWidth: Int = 32, val dataWidth: Int = 32) extends Mo
     rValid := false.B
   }
 
+  val writingMemH2C = doWrite && writeWord === XDMAConfigReg.MemH2C.id.U
   when(io.memCtrl.memInit && io.memCtrl.memStatus =/= 0.U) {
     regfile(XDMAConfigReg.MemInit.id) := io.memCtrl.memStatus
   }
-  when(io.memCtrl.memH2C && io.memCtrl.memStatus =/= 0.U) {
+  when(io.memCtrl.memH2C && io.memCtrl.memStatus =/= 0.U && !writingMemH2C) {
     regfile(XDMAConfigReg.MemH2C.id) := io.memCtrl.memStatus
   }
 }

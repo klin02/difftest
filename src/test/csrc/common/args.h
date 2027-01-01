@@ -97,6 +97,8 @@ struct CommonArgs {
 #ifdef FPGA_HOST
   bool enable_link = true;
   bool xdma_batch_read = false;
+  int sparse_h2c = -1; // -1: auto via HOST_IO_CAPS, 0: off, 1: force on (with fallback)
+  bool zero_tail = true;
   uint32_t ila_size = 0;
   const char *take_cpt = nullptr;
 #endif

@@ -237,12 +237,35 @@ void fpga_init() {
   assert(mem);
   uint64_t h2c_size = mem->pad_img_size(1024ull * 1024ull);
   uint64_t h2c_size_mb = h2c_size / (1024ull * 1024ull);
-  printf("[fpga-host] H2C workload size: %" PRIu64 " bytes (%" PRIu64 "MB)\n", h2c_size, h2c_size_mb);
+  const uint32_t caps = xdma_device->fpga_io_read(HOST_IO_CAPS);
+  const bool hw_sparse_h2c = (caps & HOST_IO_CAP_SPARSE_H2C) != 0;
+  bool use_sparse_h2c = false;
+  if (args.sparse_h2c == 1) {
+    if (hw_sparse_h2c) {
+      use_sparse_h2c = true;
+    } else {
+      fprintf(stderr,
+              "[fpga-host] WARN: --sparse-h2c requested, but bitstream lacks HOST_IO_CAP_SPARSE_H2C (caps=0x%" PRIx32
+              "); falling back to legacy linear H2C\n",
+              caps);
+    }
+  } else if (args.sparse_h2c == -1) {
+    use_sparse_h2c = hw_sparse_h2c;
+  }
+  const bool zero_tail = use_sparse_h2c && args.zero_tail && !args.random_mem;
+  printf("[fpga-host] H2C workload size: %" PRIu64 " bytes (%" PRIu64 "MB), ram: %uMB, mode: %s%s\n", h2c_size,
+         h2c_size_mb, ram_size_mb, use_sparse_h2c ? "sparse" : "linear", zero_tail ? "+zero-tail" : "");
   uint32_t h2c_start = uptime();
+  xdma_device->fpga_io(HOST_IO_RAM_SIZE_MB, ram_size_mb);
   xdma_device->fpga_io(HOST_IO_H2C_SIZE_MB, static_cast<uint32_t>(h2c_size_mb));
-  xdma_device->fpga_io(HOST_IO_MEM_H2C, true);
-  xdma_device->h2c_load_workload(mem->as_ptr(), h2c_size);
-  xdma_device->wait_fpga_io_done(HOST_IO_MEM_H2C, "memory H2C load");
+  if (use_sparse_h2c) {
+    xdma_device->fpga_io(HOST_IO_MEM_H2C, HOST_IO_MEM_H2C_ENABLE | HOST_IO_MEM_H2C_SPARSE);
+    xdma_device->h2c_load_workload_sparse(mem->as_ptr(), h2c_size, ram_size, zero_tail);
+  } else {
+    xdma_device->fpga_io(HOST_IO_MEM_H2C, HOST_IO_MEM_H2C_ENABLE);
+    xdma_device->h2c_load_workload(mem->as_ptr(), h2c_size);
+  }
+  xdma_device->wait_fpga_io_done(HOST_IO_MEM_H2C, use_sparse_h2c ? "memory sparse H2C load" : "memory H2C load");
   printf("[fpga-host] H2C load done, elapsed = %ums\n", uptime() - h2c_start);
 #else // CONFIG_USE_XDMA_H2C
 #ifdef FPGA_SIM
