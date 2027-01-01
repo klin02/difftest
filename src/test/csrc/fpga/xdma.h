@@ -52,6 +52,11 @@
 #define HOST_IO_ILA_BASE_LO      0x34
 #define HOST_IO_ILA_BASE_HI      0x38
 #define HOST_IO_ILA_SIZE         0x3c
+#define HOST_IO_CAPS             0x40
+
+#define HOST_IO_CAP_SPARSE_H2C   (1u << 0)
+#define HOST_IO_MEM_H2C_ENABLE   (1u << 0)
+#define HOST_IO_MEM_H2C_SPARSE   (1u << 1)
 
 #define DMA_PACKGE_NUM 8
 // DMA_PADDING (packge_idx(1) + difftest_data) send width to be calculated by mod up
@@ -150,6 +155,7 @@ public:
 
   void wait_fpga_io_done(uint64_t address, const char *tag) override;
   void h2c_load_workload(const void *payload, uint64_t size) override;
+  void h2c_load_workload_sparse(const void *payload, uint64_t size, uint64_t ram_size, bool zero_tail) override;
 
 private:
   // Main and parser stop this pipeline; receivers observe the same flag.

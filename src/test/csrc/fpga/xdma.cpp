@@ -16,6 +16,7 @@
 #include "xdma.h"
 #include "difftest-dpic.h"
 #include "fork_ref/fork_ref.h"
+#include "h2c_sparse.h"
 #include "mpool.h"
 #include "ram.h"
 #include "reftrace/refdrive_trace.h"
@@ -128,7 +129,8 @@ void FpgaXdma::wait_fpga_io_done(uint64_t address, const char *tag) {
       return;
     }
     if (status == 0x3) {
-      fprintf(stderr, "[fpga-host] %s failed: address range exceeds FPGA AXI address width\n", tag);
+      fprintf(stderr, "[fpga-host] %s failed: address range exceeds FPGA AXI address width or H2C protocol error\n",
+              tag);
       exit(1);
     }
     usleep(1000);
@@ -185,10 +187,77 @@ void FpgaXdma::h2c_load_workload(const void *payload, uint64_t size) {
   printf("[fpga-host] XDMA H2C queued %" PRIu64 " bytes\n", size);
 #endif // FPGA_SIM
 }
+
+void FpgaXdma::h2c_load_workload_sparse(const void *payload, uint64_t size, uint64_t ram_size, bool zero_tail) {
+  auto send_chunk = [this](const uint8_t *data, size_t len, bool is_last) {
+#ifdef FPGA_SIM
+    uint64_t offset = 0;
+    const uint64_t full_tkeep = H2C_AXIS_BYTES >= 64 ? UINT64_MAX : ((1ULL << H2C_AXIS_BYTES) - 1ULL);
+    while (offset < len) {
+      size_t beat_bytes = std::min<uint64_t>(H2C_AXIS_BYTES, len - offset);
+      char beat[H2C_AXIS_BYTES] = {};
+      memcpy(beat, data + offset, beat_bytes);
+      uint64_t tkeep = beat_bytes == H2C_AXIS_BYTES ? full_tkeep : ((1ULL << beat_bytes) - 1ULL);
+      bool tlast = is_last && (offset + beat_bytes >= len);
+      if (xdma_sim_h2c_write(0, beat, tkeep, tlast, sizeof(beat)) != static_cast<int>(sizeof(beat))) {
+        fprintf(stderr, "[fpga-host] FPGA_SIM sparse H2C shared-memory write failed\n");
+        exit(-1);
+      }
+      offset += beat_bytes;
+    }
+#else
+    (void)is_last;
+    size_t offset = 0;
+    while (offset < len) {
+      size_t request = std::min<size_t>(h2c_sparse::STAGE_BYTES, len - offset);
+      ssize_t written = relay ? relay->write(data + offset, request) : write(xdma_h2c_fd, data + offset, request);
+      if (written < 0) {
+        if (errno == EINTR)
+          continue;
+        perror("[fpga-host] XDMA sparse H2C write failed");
+        exit(-1);
+      }
+      if (written == 0) {
+        fprintf(stderr, "[fpga-host] XDMA sparse H2C zero write at offset=%zu\n", offset);
+        exit(-1);
+      }
+      offset += static_cast<size_t>(written);
+    }
+#endif // FPGA_SIM
+  };
+
+  h2c_sparse::Stats stats;
+  try {
+    stats = h2c_sparse::encode_stream(payload, size, ram_size, zero_tail, H2C_AXIS_BYTES, send_chunk);
+  } catch (const std::exception &e) {
+    fprintf(stderr, "[fpga-host] sparse H2C encoding failed: %s\n", e.what());
+    exit(-1);
+  }
+  const double image_mb = stats.image_bytes / (1024.0 * 1024.0);
+  const double ram_mb = stats.ram_bytes / (1024.0 * 1024.0);
+  const double wire_mb = stats.wire_bytes / (1024.0 * 1024.0);
+  const double zero_mb = stats.zero_fill_bytes / (1024.0 * 1024.0);
+  const double denom = zero_tail ? static_cast<double>(stats.ram_bytes) : static_cast<double>(stats.image_bytes);
+  const double ratio_pct = denom > 0.0 ? (100.0 * stats.wire_bytes / denom) : 0.0;
+  const double speedup = stats.wire_bytes > 0 ? (denom / stats.wire_bytes) : 0.0;
+  printf(
+      "[fpga-host] Sparse H2C: image=%.0fMB ram=%.0fMB wire=%.1fMB (%.1f%%, %.1fx) zero_fill=%.0fMB "
+      "cmds=%" PRIu64 " (raw=%" PRIu64 " zero=%" PRIu64 " end=%" PRIu64 ") axis=%zuB elapsed=%.1fms\n",
+      image_mb, ram_mb, wire_mb, ratio_pct, speedup, zero_mb,
+      stats.raw_cmds + stats.zero_cmds + stats.end_cmds, stats.raw_cmds, stats.zero_cmds, stats.end_cmds,
+      H2C_AXIS_BYTES, stats.elapsed_ms);
+}
 #else
 void FpgaXdma::h2c_load_workload(const void *payload, uint64_t size) {
   (void)payload;
   (void)size;
+  fprintf(stderr, "[fpga-host] XDMA H2C workload support is disabled (CONFIG_USE_XDMA_H2C=0)\n");
+}
+void FpgaXdma::h2c_load_workload_sparse(const void *payload, uint64_t size, uint64_t ram_size, bool zero_tail) {
+  (void)payload;
+  (void)size;
+  (void)ram_size;
+  (void)zero_tail;
   fprintf(stderr, "[fpga-host] XDMA H2C workload support is disabled (CONFIG_USE_XDMA_H2C=0)\n");
 }
 #endif // CONFIG_USE_XDMA_H2C
