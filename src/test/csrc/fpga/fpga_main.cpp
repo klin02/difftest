@@ -243,7 +243,16 @@ void fpga_init() {
   uint64_t h2c_size = mem->pad_img_size(1024ull * 1024ull);
   uint64_t h2c_size_mb = h2c_size / (1024ull * 1024ull);
   const uint32_t caps = xdma_device->fpga_io_read(HOST_IO_CAPS);
-  const bool hw_sparse_h2c = (caps & HOST_IO_CAP_SPARSE_H2C) != 0;
+  bool hw_sparse_h2c = (caps & HOST_IO_CAP_SPARSE_H2C) != 0;
+  if (!hw_sparse_h2c && args.sparse_h2c != 0) {
+    // Fallback probe for transports whose Config BAR window ends at 0x3c (e.g. legacy UVHS GBus wrapper):
+    // Writing HOST_IO_MEM_H2C=0x2 (bit1=sparse, bit0=0 idle) latches h2cSparseMode and reads back 0x4 on
+    // sparse-capable RTL vs 0x2 on legacy RTL, without starting H2C.
+    xdma_device->fpga_io(HOST_IO_MEM_H2C, HOST_IO_MEM_H2C_SPARSE);
+    const uint32_t probe = xdma_device->fpga_io_read(HOST_IO_MEM_H2C);
+    xdma_device->fpga_io(HOST_IO_MEM_H2C, 0);
+    hw_sparse_h2c = (probe & 0x7u) == 0x4u;
+  }
   bool use_sparse_h2c = false;
   if (args.sparse_h2c == 1) {
     if (hw_sparse_h2c) {
