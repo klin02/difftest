@@ -157,6 +157,7 @@ class H2CAXIs2Mem(
     val ramSizeMB = Input(UInt(32.W))
     val axis = Flipped(new AXI4Stream(axisWidth))
     val axi = new AXI4Bundle(addrWidth, dataWidth, idWidth, userWidth)
+    val busy = Output(Bool())
     val done = Output(Bool())
     val error = Output(Bool())
   })
@@ -229,6 +230,7 @@ class H2CAXIs2Mem(
   io.axi.ar.bits := 0.U.asTypeOf(io.axi.ar.bits)
   io.axi.r.ready := false.B
 
+  io.busy := state === sAddr || state === sData || state === sResp
   io.done := state === sDone
   io.error := state === sError
   fifo.io.deq.ready := (state === sReadPayload || state === sReadHeader) && io.enable
@@ -336,7 +338,9 @@ class H2CAXIs2Mem(
         when(io.axi.b.fire) {
           val clearedBeats = burstBeats.asTypeOf(beatsLeft)
           beatsLeft := beatsLeft - clearedBeats
-          when(beatsLeft === clearedBeats) {
+          when(io.axi.b.bits.id =/= 0.U || io.axi.b.bits.resp =/= 0.U) {
+            state := sError
+          }.elsewhen(beatsLeft === clearedBeats) {
             state := Mux(isSparse, sReadHeader, sDone)
           }.otherwise {
             state := Mux(zeroMode, sSetup, sReadPayload)
@@ -432,13 +436,9 @@ class DifftestMemCtrl(
   private val maxInitBytes =
     if (baseAddr >= (BigInt(1) << addrWidth)) BigInt(0) else (BigInt(1) << addrWidth) - baseAddr
   private val initRangeError = io.ctrl.ramSizeMB =/= 0.U && initBytes > maxInitBytes.U(initBytesWidth.W)
-  private val start = io.ctrl.memInit && io.ctrl.ramSizeMB =/= 0.U && !initRangeError
   private val randomData = VecInit(lfsrWords(lfsr, wordsPerBeat)).asUInt
   private val nextState = stepLFSR(lfsr, wordsPerBeat)
   private val memDone = state === sDone
-  private val memSrcInit = io.ctrl.memInit
-  private val memSrcH2C = io.ctrl.memH2C && !memSrcInit
-  private val memSrcCPU = io.ctrl.memCPU && !memSrcInit && !memSrcH2C
   private val memInitAxi = Wire(new AXI4Bundle(addrWidth, dataWidth, idWidth, userWidth))
   private val h2c = Module(new H2CAXIs2Mem(hostAxisWidth, addrWidth, dataWidth, idWidth, userWidth, baseAddr))
   private val cpuDelayConfig = Module(new StableUIntCDC(32))
@@ -449,19 +449,53 @@ class DifftestMemCtrl(
     Module(new AXI4DynamicDelayer(axiType))
   }
 
+  // Hold the mux through the CPU clock domain's drain acknowledgement. Even a short
+  // enable request must be acknowledged before starting the return handshake.
+  private val cpuReq = RegInit(false.B)
+  private val cpuAck = Wire(Bool())
+  private val cpuAckSync = RegNext(RegNext(cpuAck, false.B), false.B)
+  private val memSrcCPU = cpuReq || cpuAckSync
+  private val initBusy = state === sAddr || state === sData || state === sResp
+  private val memSrcInit = initBusy || (!memSrcCPU && !h2c.io.busy && io.ctrl.memInit)
+  private val memSrcH2C = h2c.io.busy || (!memSrcCPU && !memSrcInit && io.ctrl.memH2C)
+  when(cpuReq === cpuAckSync) {
+    cpuReq := io.ctrl.memCPU && !io.ctrl.memInit && !io.ctrl.memH2C && !initBusy && !h2c.io.busy
+  }
+
   h2c.io.hostClock := io.hostClock
-  h2c.io.enable := io.ctrl.memH2C
+  h2c.io.enable := memSrcH2C
   h2c.io.sparse := io.ctrl.memH2CSparse
   h2c.io.sizeMB := io.ctrl.h2cSizeMB
   h2c.io.ramSizeMB := io.ctrl.ramSizeMB
   h2c.io.axis <> io.h2c
-  cpuDelay.io.enable := memSrcCPU
   cpuDelay.io.delayCycles := cpuDelayConfig.io.out
-  cpuDelay.io.in.aw <> io.cpu.aw
-  cpuDelay.io.in.w <> io.cpu.w
-  cpuDelay.io.in.ar <> io.cpu.ar
-  // Keep mode gating and CPU response arbitration off the same ready/valid path.
   withClockAndReset(io.cpuClock, reset) {
+    // Count at the CPU boundary so the independent delay queues are included.
+    val admit = RegNext(RegNext(cpuReq, false.B), false.B)
+    def outstanding(issue: Bool, complete: Bool): UInt = {
+      val count = RegInit(0.U(8.W))
+      when(issue =/= complete) {
+        count := Mux(issue, count + 1.U, count - 1.U)
+      }
+      assert(!complete || count =/= 0.U)
+      count
+    }
+    val writes = outstanding(io.cpu.aw.fire, io.cpu.b.fire)
+    val pendingW = outstanding(io.cpu.aw.fire, io.cpu.w.fire && io.cpu.w.bits.last)
+    val reads = outstanding(io.cpu.ar.fire, io.cpu.r.fire && io.cpu.r.bits.last)
+    cpuAck := RegNext(admit || writes.orR || pendingW.orR || reads.orR, false.B)
+    cpuDelay.io.enable := admit || cpuAck
+
+    // Do not admit an orphan W burst. After admission stops, only W beats
+    // belonging to previously accepted addresses can still enter the delayer.
+    def gate[T <: Data](src: DecoupledIO[T], dst: DecoupledIO[T], allow: Bool): Unit = {
+      dst.bits := src.bits
+      dst.valid := src.valid && allow
+      src.ready := dst.ready && allow
+    }
+    gate(io.cpu.aw, cpuDelay.io.in.aw, admit && !writes.andR)
+    gate(io.cpu.ar, cpuDelay.io.in.ar, admit && !reads.andR)
+    gate(io.cpu.w, cpuDelay.io.in.w, pendingW.orR)
     io.cpu.r <> Queue(cpuDelay.io.in.r, entries = 2, pipe = false, flow = false)
     io.cpu.b <> Queue(cpuDelay.io.in.b, entries = 2, pipe = false, flow = false)
   }
@@ -469,6 +503,7 @@ class DifftestMemCtrl(
   io.ctrl.memStatus := MuxCase(
     0.U(2.W),
     Seq(
+      (memSrcCPU || initBusy || h2c.io.busy) -> 1.U(2.W),
       (io.ctrl.memInit && initRangeError) -> 3.U(2.W),
       (io.ctrl.memInit && memDone) -> 2.U(2.W),
       (io.ctrl.memH2C && h2c.io.error) -> 3.U(2.W),
@@ -497,7 +532,7 @@ class DifftestMemCtrl(
 
   switch(state) {
     is(sIdle) {
-      when(start) {
+      when(memSrcInit && io.ctrl.ramSizeMB =/= 0.U && !initRangeError) {
         val seedState = nextLFSR(Cat(0.U(32.W), io.ctrl.seed))
         val initFirstWord = Mux(io.ctrl.seed === 0.U, 0.U, seedState)
         addr := baseAddr.U
@@ -516,7 +551,7 @@ class DifftestMemCtrl(
       val maxThisBurst = Mux(beatsTo4KB < maxBurstBeats.U(10.W), beatsTo4KB(8, 0), maxBurstBeats.U(9.W))
       burstBeats := Mux(beatsLeft > maxThisBurst, maxThisBurst, beatsLeft(8, 0))
       beat := 0.U
-      state := Mux(beatsLeft === 0.U, sDone, sAddr)
+      state := Mux(!memSrcInit, sIdle, Mux(beatsLeft === 0.U, sDone, sAddr))
     }
     is(sAddr) {
       when(memInitAxi.aw.fire) {

@@ -32,7 +32,7 @@ import difftest.common.AXI4LiteBundle
   *   - 0x18: HOST_IO_SEED
   *   - 0x1c: HOST_IO_RAM_SIZE_MB
   *   - 0x20: HOST_IO_MEM_INIT
-  *   - 0x24: HOST_IO_MEM_CPU
+  *   - 0x24: HOST_IO_MEM_CPU (bit0=enable, bit1=AXI busy, RO)
   *   - 0x28: HOST_IO_MEM_H2C (W: bit0=enable, bit1=sparse; R: [1:0]=status, bit2=sparse)
   *   - 0x2c: HOST_IO_H2C_SIZE_MB
   *   - 0x30: HOST_IO_CPU_AXI_DELAY
@@ -58,7 +58,7 @@ class HostMemCtrlIO extends Bundle {
   val ramSizeMB = Output(UInt(32.W))
   val h2cSizeMB = Output(UInt(32.W))
   val cpuAXIDelay = Output(UInt(32.W))
-  val memStatus = Input(UInt(2.W))
+  val memStatus = Input(UInt(2.W)) // idle, busy, done, error
 }
 
 private object HostConfigReg extends Enumeration {
@@ -81,7 +81,10 @@ class HostConfigBar(val addrWidth: Int = 32, val dataWidth: Int = 32) extends Mo
   private val numRegs = HostConfigReg.maxId
   private val idxBits = log2Ceil(numRegs)
   private val regfile = RegInit(VecInit(Seq.tabulate(numRegs) { idx =>
-    val init = if (idx == HostConfigReg.SquashMaxFused.id) 255 else 0
+    val init =
+      if (idx == HostConfigReg.SquashMaxFused.id) 255
+      else if (idx == HostConfigReg.HostReset.id) 1 // Hold the CPU through CFG_RESET and memory loading.
+      else 0
     init.U(dataWidth.W)
   }))
 
@@ -90,20 +93,23 @@ class HostConfigBar(val addrWidth: Int = 32, val dataWidth: Int = 32) extends Mo
   io.ilaBase := ilaBase
   io.ilaSize := regfile(HostConfigReg.IlaSize.id)
 
+  // CFG_RESET resets this BAR and the controller, but not the downstream DDR bridge.
+  private val resetReq = regfile(HostConfigReg.CfgReset.id)(0)
+  private val axiBusy = io.memCtrl.memStatus === 1.U
+  io.cfgReset := resetReq && !axiBusy
   io.hostCtrl.reset := regfile(HostConfigReg.HostReset.id)(0)
-  io.hostCtrl.diffEnable := regfile(HostConfigReg.DiffEnable.id)(0)
+  io.hostCtrl.diffEnable := regfile(HostConfigReg.DiffEnable.id)(0) && !resetReq
   io.hostCtrl.ilaTrigger := regfile(HostConfigReg.IlaTrigger.id)(0)
   io.hostCtrl.enableSquash := regfile(HostConfigReg.EnableSquash.id)(0)
   io.hostCtrl.squashMaxFused := regfile(HostConfigReg.SquashMaxFused.id)(7, 0)
-  io.memCtrl.memInit := regfile(HostConfigReg.MemInit.id)(0)
-  io.memCtrl.memH2C := regfile(HostConfigReg.MemH2C.id)(0)
+  io.memCtrl.memInit := regfile(HostConfigReg.MemInit.id)(0) && !resetReq
+  io.memCtrl.memH2C := regfile(HostConfigReg.MemH2C.id)(0) && !resetReq
   io.memCtrl.memH2CSparse := h2cSparseMode
-  io.memCtrl.memCPU := regfile(HostConfigReg.MemCPU.id)(0)
+  io.memCtrl.memCPU := regfile(HostConfigReg.MemCPU.id)(0) && !resetReq
   io.memCtrl.seed := regfile(HostConfigReg.Seed.id)
   io.memCtrl.ramSizeMB := regfile(HostConfigReg.RamSizeMB.id)
   io.memCtrl.h2cSizeMB := regfile(HostConfigReg.H2CSizeMB.id)
   io.memCtrl.cpuAXIDelay := regfile(HostConfigReg.CpuAXIDelay.id)
-  io.cfgReset := regfile(HostConfigReg.CfgReset.id)(0)
 
   private def mergeByByte(oldData: UInt, newData: UInt, strb: UInt): UInt = {
     VecInit((0 until dataWidth / 8).map { i =>
@@ -179,7 +185,7 @@ class HostConfigBar(val addrWidth: Int = 32, val dataWidth: Int = 32) extends Mo
     val regVal = Mux(
       readWord === HostConfigReg.MemH2C.id.U,
       Cat(regfile(readIdx)(dataWidth - 1, 3), h2cSparseMode, regfile(readIdx)(1, 0)),
-      regfile(readIdx),
+      Mux(readWord === HostConfigReg.MemCPU.id.U, Cat(axiBusy, io.memCtrl.memCPU), regfile(readIdx)),
     )
     rData := Mux(
       readWord === capsAddrWord,
@@ -194,10 +200,10 @@ class HostConfigBar(val addrWidth: Int = 32, val dataWidth: Int = 32) extends Mo
   }
 
   val writingMemH2C = doWrite && writeWord === HostConfigReg.MemH2C.id.U
-  when(io.memCtrl.memInit && io.memCtrl.memStatus =/= 0.U) {
+  when(io.memCtrl.memInit && io.memCtrl.memStatus(1)) {
     regfile(HostConfigReg.MemInit.id) := io.memCtrl.memStatus
   }
-  when(io.memCtrl.memH2C && io.memCtrl.memStatus =/= 0.U && !writingMemH2C) {
+  when(io.memCtrl.memH2C && io.memCtrl.memStatus(1) && !writingMemH2C) {
     regfile(HostConfigReg.MemH2C.id) := io.memCtrl.memStatus
   }
 }

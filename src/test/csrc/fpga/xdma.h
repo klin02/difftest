@@ -54,6 +54,7 @@
 #define HOST_IO_ILA_SIZE         0x3c
 #define HOST_IO_CAPS             0x40
 
+#define HOST_IO_MEM_CPU_BUSY     (1u << 1)
 #define HOST_IO_CAP_SPARSE_H2C   (1u << 0)
 #define HOST_IO_MEM_H2C_ENABLE   (1u << 0)
 #define HOST_IO_MEM_H2C_SPARSE   (1u << 1)

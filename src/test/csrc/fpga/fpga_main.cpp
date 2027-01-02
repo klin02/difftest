@@ -177,6 +177,22 @@ static bool run_external_cmd(const char *cmd, const char *tag) {
   return false;
 }
 
+static void quiesce_cpu() {
+  // Disabling the link ungates the CPU clock. Keep the CPU out of reset until
+  // it has supplied the remaining W beats and consumed the final responses.
+  xdma_device->fpga_io(HOST_IO_LINK_ENABLE, false);
+  xdma_device->fpga_io(HOST_IO_MEM_CPU, false);
+  const uint32_t start = uptime();
+  do {
+    usleep(1000); // Legacy bitstreams have no busy bit; allow the switch to settle.
+    if (uptime() - start >= 5000) {
+      fprintf(stderr, "[fpga-host] timeout draining CPU AXI before reset\n");
+      exit(1);
+    }
+  } while (xdma_device->fpga_io_read(HOST_IO_MEM_CPU) & HOST_IO_MEM_CPU_BUSY);
+  xdma_device->fpga_io(HOST_IO_RESET, true);
+}
+
 void fpga_init() {
   uint64_t ram_size = args.ram_size ? parse_ramsize(args.ram_size) : DEFAULT_EMU_RAM_SIZE;
   if (ram_size % (1024 * 1024) != 0) {
@@ -219,8 +235,11 @@ void fpga_init() {
   static_cast<FpgaXdma *>(xdma_device)->set_packet_callbacks(nullptr, fpga_ref_fork_abort);
 #endif
 #endif
+  quiesce_cpu();
   xdma_device->fpga_io(HOST_IO_CFG_RESET, true);
   sleep(1);
+  // Older BARs clear HOST_IO_RESET on CFG_RESET.
+  xdma_device->fpga_io(HOST_IO_RESET, true);
 
   init_ram(args.image, ram_size, args.random_mem, args.seed);
   init_flash(args.flash_bin);
@@ -293,7 +312,6 @@ void fpga_init() {
 #endif // FPGA_SIM
 #endif // CONFIG_USE_XDMA_H2C
 
-  xdma_device->fpga_io(HOST_IO_RESET, true);
   if (args.ila_size)
     xdma_device->fpga_io(HOST_IO_ILA_SIZE, args.ila_size);
   xdma_device->fpga_io(HOST_IO_CPU_AXI_DELAY, args.cpu_axi_delay);
@@ -405,9 +423,7 @@ void fpga_finish() {
   if (!xdma_device->finish_stream() && signal_num == 0)
     fpga_result = FPGA_FAIL;
 
-  // Disable the DiffTest link after receiver/worker threads stop, before
-  // transport teardown and any ILA upload.
-  xdma_device->fpga_io(HOST_IO_LINK_ENABLE, false);
+  quiesce_cpu();
   delete xdma_device;
 
   if (args.refdrive_trace_name)
